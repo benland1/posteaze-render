@@ -66,6 +66,24 @@ async function download(url, outPath) {
   fs.writeFileSync(outPath, Buffer.from(await res.arrayBuffer()));
 }
 
+// Write a base64-encoded image (e.g. from gpt-image-1) straight to disk.
+// Accepts raw base64 or a data: URI; tolerates whitespace/newlines.
+function writeB64(b64, outPath) {
+  const clean = String(b64).replace(/^data:image\/\w+;base64,/, "").replace(/\s/g, "");
+  fs.writeFileSync(outPath, Buffer.from(clean, "base64"));
+}
+
+// Resolve a scene's image to a file, from either a URL or base64 data.
+async function resolveImage(scene, outPath) {
+  if (scene.imageB64) {
+    writeB64(scene.imageB64, outPath);
+  } else if (scene.imageUrl) {
+    await download(scene.imageUrl, outPath);
+  } else {
+    throw new Error("scene has neither imageUrl nor imageB64");
+  }
+}
+
 // Get audio duration via ffprobe
 async function durationOf(file) {
   const { stdout } = await execFileP("ffprobe", [
@@ -108,7 +126,7 @@ async function renderScene(scene, voiceId, idx, workDir) {
   const outPath = path.join(workDir, `s${idx}.mp4`);
 
   await tts(scene.text, voiceId, audioPath);
-  await download(scene.imageUrl, imgPath);
+  await resolveImage(scene, imgPath);
   const dur = await durationOf(audioPath);
 
   const caption = escapeDrawText(wrap(scene.caption || scene.text));
