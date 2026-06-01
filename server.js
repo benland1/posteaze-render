@@ -80,7 +80,8 @@ async function genImage(prompt, outPath) {
       model: "gpt-image-1",
       prompt,
       n: 1,
-      size: "1024x1536",
+      size: "1024x1024",
+      quality: "low",
     }),
   });
   if (!res.ok) throw new Error(`Image gen failed ${res.status}: ${await res.text()}`);
@@ -156,16 +157,17 @@ async function renderScene(scene, voiceId, idx, workDir) {
   const dur = await durationOf(audioPath);
 
   const caption = escapeDrawText(wrap(scene.caption || scene.text));
-  const frames = Math.max(1, Math.round(dur * 30));
+  const frames = Math.max(1, Math.round(dur * 24));
 
-  // Ken-Burns slow zoom + caption overlay, render to a silent clip then add audio
+  // Ken-Burns slow zoom + caption overlay, render to a silent clip then add audio.
+  // 720x1280 @ 24fps keeps memory/CPU low enough for Railway's instance.
   const vf =
-    `scale=1080:1920:force_original_aspect_ratio=increase,` +
-    `crop=1080:1920,` +
-    `zoompan=z='min(zoom+0.0008,1.15)':d=${frames}:s=1080x1920:fps=30,` +
-    `drawbox=y=ih-360:color=black@0.55:width=iw:height=360:t=fill,` +
-    `drawtext=text='${caption}':fontcolor=white:fontsize=52:` +
-    `x=(w-text_w)/2:y=h-300:line_spacing=12:` +
+    `scale=720:1280:force_original_aspect_ratio=increase,` +
+    `crop=720:1280,` +
+    `zoompan=z='min(zoom+0.0008,1.15)':d=${frames}:s=720x1280:fps=24,` +
+    `drawbox=y=ih-240:color=black@0.55:width=iw:height=240:t=fill,` +
+    `drawtext=text='${caption}':fontcolor=white:fontsize=36:` +
+    `x=(w-text_w)/2:y=h-200:line_spacing=10:` +
     `fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf`;
 
   await execFileP("ffmpeg", [
@@ -174,8 +176,8 @@ async function renderScene(scene, voiceId, idx, workDir) {
     "-i", audioPath,
     "-vf", vf,
     "-t", String(dur),
-    "-c:v", "libx264", "-pix_fmt", "yuv420p",
-    "-c:a", "aac", "-b:a", "128k",
+    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+    "-c:a", "aac", "-b:a", "96k",
     "-shortest",
     outPath,
   ]);
