@@ -25,9 +25,10 @@ const crypto = require("crypto");
 
 const execFileP = promisify(execFile);
 const app = express();
-app.use(express.json({ limit: "10mb" }));
+app.use(express.json({ limit: "2mb" }));
 
 const ELEVEN_KEY = process.env.ELEVENLABS_API_KEY;
+const OPENAI_KEY = process.env.OPENAI_API_KEY;
 const DEFAULT_VOICE = process.env.ELEVENLABS_VOICE_ID || "21m00Tcm4TlvDq8ikWAM"; // Rachel
 const TMP = process.env.TMP_DIR || "/tmp/posteaze";
 const PUBLIC_BASE = process.env.PUBLIC_BASE_URL; // e.g. https://posteaze-render.up.railway.app
@@ -66,21 +67,46 @@ async function download(url, outPath) {
   fs.writeFileSync(outPath, Buffer.from(await res.arrayBuffer()));
 }
 
-// Write a base64-encoded image (e.g. from gpt-image-1) straight to disk.
+// Generate an image from a text prompt via gpt-image-1, write it to disk.
+// Keeps the heavy base64 inside this service so it never travels through n8n.
+async function genImage(prompt, outPath) {
+  const res = await fetch("https://api.openai.com/v1/images/generations", {
+    method: "POST",
+    headers: {
+      "Authorization": `Bearer ${OPENAI_KEY}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      model: "gpt-image-1",
+      prompt,
+      n: 1,
+      size: "1024x1536",
+    }),
+  });
+  if (!res.ok) throw new Error(`Image gen failed ${res.status}: ${await res.text()}`);
+  const data = await res.json();
+  const b64 = data?.data?.[0]?.b64_json;
+  if (!b64) throw new Error("Image gen returned no b64_json");
+  writeB64(b64, outPath);
+}
+
+// Write a base64-encoded image straight to disk.
 // Accepts raw base64 or a data: URI; tolerates whitespace/newlines.
 function writeB64(b64, outPath) {
   const clean = String(b64).replace(/^data:image\/\w+;base64,/, "").replace(/\s/g, "");
   fs.writeFileSync(outPath, Buffer.from(clean, "base64"));
 }
 
-// Resolve a scene's image to a file, from either a URL or base64 data.
+// Resolve a scene's image to a file: generate from prompt, or accept b64/url.
 async function resolveImage(scene, outPath) {
-  if (scene.imageB64) {
+  if (scene.imagePrompt) {
+    await genImage(scene.imagePrompt, outPath);
+  } else if (scene.imageB64) {
     writeB64(scene.imageB64, outPath);
   } else if (scene.imageUrl) {
     await download(scene.imageUrl, outPath);
   } else {
-    throw new Error("scene has neither imageUrl nor imageB64");
+    throw new Error("scene has no imagePrompt, imageB64, or imageUrl");
   }
 }
 
