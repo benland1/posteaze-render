@@ -80,8 +80,8 @@ async function genImage(prompt, outPath) {
       model: "gpt-image-1",
       prompt,
       n: 1,
-      size: "1024x1024",
-      quality: "low",
+      size: "1024x1536",
+      quality: "high",
     }),
   });
   if (!res.ok) throw new Error(`Image gen failed ${res.status}: ${await res.text()}`);
@@ -157,17 +157,16 @@ async function renderScene(scene, voiceId, idx, workDir) {
   const dur = await durationOf(audioPath);
 
   const caption = escapeDrawText(wrap(scene.caption || scene.text));
-  const frames = Math.max(1, Math.round(dur * 24));
+  const frames = Math.max(1, Math.round(dur * 30));
 
-  // Ken-Burns slow zoom + caption overlay, render to a silent clip then add audio.
-  // 720x1280 @ 24fps keeps memory/CPU low enough for Railway's instance.
+  // Ken-Burns slow zoom + caption overlay, full 1080x1920 @ 30fps.
   const vf =
-    `scale=720:1280:force_original_aspect_ratio=increase,` +
-    `crop=720:1280,` +
-    `zoompan=z='min(zoom+0.0008,1.15)':d=${frames}:s=720x1280:fps=24,` +
-    `drawbox=y=ih-240:color=black@0.55:width=iw:height=240:t=fill,` +
-    `drawtext=text='${caption}':fontcolor=white:fontsize=36:` +
-    `x=(w-text_w)/2:y=h-200:line_spacing=10:` +
+    `scale=1080:1920:force_original_aspect_ratio=increase,` +
+    `crop=1080:1920,` +
+    `zoompan=z='min(zoom+0.0008,1.15)':d=${frames}:s=1080x1920:fps=30,` +
+    `drawbox=y=ih-360:color=black@0.55:width=iw:height=360:t=fill,` +
+    `drawtext=text='${caption}':fontcolor=white:fontsize=52:` +
+    `x=(w-text_w)/2:y=h-300:line_spacing=12:` +
     `fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf`;
 
   await execFileP("ffmpeg", [
@@ -176,8 +175,8 @@ async function renderScene(scene, voiceId, idx, workDir) {
     "-i", audioPath,
     "-vf", vf,
     "-t", String(dur),
-    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
-    "-c:a", "aac", "-b:a", "96k",
+    "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p",
+    "-c:a", "aac", "-b:a", "128k",
     "-shortest",
     outPath,
   ]);
@@ -185,22 +184,19 @@ async function renderScene(scene, voiceId, idx, workDir) {
   return outPath;
 }
 
-app.post("/render", async (req, res) => {
-  const { scenes, voiceId } = req.body || {};
-  if (!Array.isArray(scenes) || scenes.length === 0) {
-    return res.status(400).json({ error: "scenes[] required" });
-  }
-  const id = crypto.randomBytes(6).toString("hex");
+// In-memory job store. { status: 'processing'|'done'|'error', videoUrl?, error? }
+const jobs = {};
+
+// Run the full render in the background, updating the job record as it goes.
+async function runJob(id, scenes, voiceId) {
   const workDir = path.join(TMP, id);
   fs.mkdirSync(workDir, { recursive: true });
-
   try {
     const clips = [];
     for (let i = 0; i < scenes.length; i++) {
       clips.push(await renderScene(scenes[i], voiceId || DEFAULT_VOICE, i, workDir));
     }
 
-    // Concat list
     const listPath = path.join(workDir, "list.txt");
     fs.writeFileSync(listPath, clips.map((c) => `file '${c}'`).join("\n"));
 
@@ -213,15 +209,32 @@ app.post("/render", async (req, res) => {
       finalPath,
     ]);
 
-    // cleanup scene work dir (keep final)
     fs.rmSync(workDir, { recursive: true, force: true });
-
-    const videoUrl = `${PUBLIC_BASE}/files/${finalName}`;
-    res.json({ videoUrl, scenes: scenes.length });
+    jobs[id] = { status: "done", videoUrl: `${PUBLIC_BASE}/files/${finalName}` };
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: String(err.message || err) });
+    console.error(`Job ${id} failed:`, err);
+    jobs[id] = { status: "error", error: String(err.message || err) };
   }
+}
+
+// Kick off a render. Returns a jobId immediately; work continues in background.
+app.post("/render", (req, res) => {
+  const { scenes, voiceId } = req.body || {};
+  if (!Array.isArray(scenes) || scenes.length === 0) {
+    return res.status(400).json({ error: "scenes[] required" });
+  }
+  const id = crypto.randomBytes(6).toString("hex");
+  jobs[id] = { status: "processing" };
+  // Fire and forget — do NOT await; respond right away.
+  runJob(id, scenes, voiceId);
+  res.json({ jobId: id, status: "processing" });
+});
+
+// Poll a job's status. Returns { status, videoUrl? } or { status:'error', error }.
+app.get("/status/:id", (req, res) => {
+  const job = jobs[req.params.id];
+  if (!job) return res.status(404).json({ status: "not_found" });
+  res.json(job);
 });
 
 app.get("/health", (_req, res) => res.json({ ok: true }));
