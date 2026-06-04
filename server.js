@@ -28,7 +28,7 @@ const app = express();
 app.use(express.json({ limit: "2mb" }));
 
 const ELEVEN_KEY = process.env.ELEVENLABS_API_KEY;
-const OPENAI_KEY = process.env.OPENAI_API_KEY;
+const FAL_KEY = process.env.FAL_API_KEY;
 const DEFAULT_VOICE = process.env.ELEVENLABS_VOICE_ID || "21m00Tcm4TlvDq8ikWAM"; // Rachel
 const TMP = process.env.TMP_DIR || "/tmp/posteaze";
 const PUBLIC_BASE = process.env.PUBLIC_BASE_URL; // e.g. https://posteaze-render.up.railway.app
@@ -67,28 +67,27 @@ async function download(url, outPath) {
   fs.writeFileSync(outPath, Buffer.from(await res.arrayBuffer()));
 }
 
-// Generate an image from a text prompt via gpt-image-1, write it to disk.
-// Keeps the heavy base64 inside this service so it never travels through n8n.
+// Generate an image from a text prompt via fal.ai Flux 2 Pro, write it to disk.
+// Flux 2 Pro returns a hosted URL (not base64), which we then download.
 async function genImage(prompt, outPath) {
-  const res = await fetch("https://api.openai.com/v1/images/generations", {
+  const res = await fetch("https://fal.run/fal-ai/flux-2-pro", {
     method: "POST",
     headers: {
-      "Authorization": `Bearer ${OPENAI_KEY}`,
+      "Authorization": `Key ${FAL_KEY}`,
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
-      model: "gpt-image-1",
       prompt,
-      n: 1,
-      size: "1024x1536",
-      quality: "high",
+      image_size: "portrait_16_9",
+      output_format: "jpeg",
+      enable_safety_checker: true,
     }),
   });
   if (!res.ok) throw new Error(`Image gen failed ${res.status}: ${await res.text()}`);
   const data = await res.json();
-  const b64 = data?.data?.[0]?.b64_json;
-  if (!b64) throw new Error("Image gen returned no b64_json");
-  writeB64(b64, outPath);
+  const url = data?.images?.[0]?.url;
+  if (!url) throw new Error("Image gen returned no image url: " + JSON.stringify(data).slice(0, 200));
+  await download(url, outPath);
 }
 
 // Write a base64-encoded image straight to disk.
