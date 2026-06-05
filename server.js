@@ -31,7 +31,10 @@ const ELEVEN_KEY = process.env.ELEVENLABS_API_KEY;
 const FAL_KEY = process.env.FAL_API_KEY;
 const DEFAULT_VOICE = process.env.ELEVENLABS_VOICE_ID || "21m00Tcm4TlvDq8ikWAM"; // Rachel
 const TMP = process.env.TMP_DIR || "/tmp/posteaze";
-const PUBLIC_BASE = process.env.PUBLIC_BASE_URL; // e.g. https://posteaze-render.up.railway.app
+const RAW_BASE = process.env.PUBLIC_BASE_URL || ""; // e.g. posteaze-render.up.railway.app
+// Always normalize to a full https:// URL, no matter how the env var is set.
+const PUBLIC_BASE = RAW_BASE.replace(/^https?:\/\//, "").replace(/\/$/, "");
+const PUBLIC_URL = PUBLIC_BASE ? `https://${PUBLIC_BASE}` : "";
 const PORT = process.env.PORT || 3000;
 
 fs.mkdirSync(TMP, { recursive: true });
@@ -209,7 +212,7 @@ async function runJob(id, scenes, voiceId) {
     ]);
 
     fs.rmSync(workDir, { recursive: true, force: true });
-    jobs[id] = { status: "done", videoUrl: `${PUBLIC_BASE}/files/${finalName}` };
+    jobs[id] = { status: "done", videoUrl: `${PUBLIC_URL}/files/${finalName}` };
   } catch (err) {
     console.error(`Job ${id} failed:`, err);
     jobs[id] = { status: "error", error: String(err.message || err) };
