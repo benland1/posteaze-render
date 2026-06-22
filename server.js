@@ -36,6 +36,10 @@ const RAW_BASE = process.env.PUBLIC_BASE_URL || ""; // e.g. posteaze-render.up.r
 const PUBLIC_BASE = RAW_BASE.replace(/^https?:\/\//, "").replace(/\/$/, "");
 const PUBLIC_URL = PUBLIC_BASE ? `https://${PUBLIC_BASE}` : "";
 const PORT = process.env.PORT || 3000;
+// Carousel publishing is a separate (image) path; keep it behind a flag so the
+// video formats can be deployed and verified before turning carousel on.
+const ENABLE_CAROUSEL = String(process.env.ENABLE_CAROUSEL || "false") === "true";
+const CAROUSEL_MAX_SLIDES = parseInt(process.env.CAROUSEL_MAX_SLIDES || "8", 10);
 
 fs.mkdirSync(TMP, { recursive: true });
 fs.mkdirSync(path.join(TMP, "out"), { recursive: true });
@@ -91,6 +95,75 @@ async function genImage(prompt, outPath) {
   const url = data?.images?.[0]?.url;
   if (!url) throw new Error("Image gen returned no image url: " + JSON.stringify(data).slice(0, 200));
   await download(url, outPath);
+}
+
+// ---- Kling 3.0 Pro image-to-video (via fal.ai queue) ----
+// Animate a still image into a short cinematic clip with real motion.
+// Audio OFF (we lay ElevenLabs voiceover over it in the FFmpeg step).
+const KLING_ENDPOINT = "fal-ai/kling-video/v3/pro/image-to-video";
+const KLING_DURATION = process.env.KLING_DURATION || "5"; // seconds per animated clip
+
+// Upload a local file to fal storage, return its public URL.
+async function falUpload(filePath) {
+  const bytes = fs.readFileSync(filePath);
+  // Step 1: ask fal for an upload target
+  const initRes = await fetch("https://rest.alpha.fal.ai/storage/upload/initiate", {
+    method: "POST",
+    headers: { "Authorization": `Key ${FAL_KEY}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ content_type: "image/jpeg", file_name: path.basename(filePath) }),
+  });
+  if (!initRes.ok) throw new Error(`fal upload initiate failed ${initRes.status}: ${await initRes.text()}`);
+  const { upload_url, file_url } = await initRes.json();
+  // Step 2: PUT the bytes
+  const putRes = await fetch(upload_url, {
+    method: "PUT",
+    headers: { "Content-Type": "image/jpeg" },
+    body: bytes,
+  });
+  if (!putRes.ok) throw new Error(`fal upload PUT failed ${putRes.status}: ${await putRes.text()}`);
+  return file_url;
+}
+
+// Submit a Kling job, poll until done, download the resulting mp4.
+async function genVideo(imagePath, prompt, outPath) {
+  const startUrl = await falUpload(imagePath);
+
+  // Submit to the queue
+  const submitRes = await fetch(`https://queue.fal.run/${KLING_ENDPOINT}`, {
+    method: "POST",
+    headers: { "Authorization": `Key ${FAL_KEY}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      start_image_url: startUrl,
+      prompt: prompt || "Subtle cinematic motion, gentle camera push-in, natural movement. Premium, polished, modern.",
+      duration: KLING_DURATION,
+      generate_audio: false,
+    }),
+  });
+  if (!submitRes.ok) throw new Error(`Kling submit failed ${submitRes.status}: ${await submitRes.text()}`);
+  const submit = await submitRes.json();
+  const statusUrl = submit.status_url;
+  const responseUrl = submit.response_url;
+  if (!statusUrl || !responseUrl) throw new Error("Kling submit returned no status/response url: " + JSON.stringify(submit).slice(0, 200));
+
+  // Poll (Kling clips typically take ~1-3 min)
+  const deadline = Date.now() + 8 * 60 * 1000; // 8 min cap
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 6000));
+    const st = await fetch(statusUrl, { headers: { "Authorization": `Key ${FAL_KEY}` } });
+    if (!st.ok) continue;
+    const sj = await st.json();
+    if (sj.status === "COMPLETED") break;
+    if (sj.status === "FAILED" || sj.status === "ERROR") {
+      throw new Error("Kling job failed: " + JSON.stringify(sj).slice(0, 200));
+    }
+  }
+
+  const resp = await fetch(responseUrl, { headers: { "Authorization": `Key ${FAL_KEY}` } });
+  if (!resp.ok) throw new Error(`Kling result fetch failed ${resp.status}: ${await resp.text()}`);
+  const data = await resp.json();
+  const vurl = data?.video?.url || data?.data?.video?.url;
+  if (!vurl) throw new Error("Kling returned no video url: " + JSON.stringify(data).slice(0, 200));
+  await download(vurl, outPath);
 }
 
 // Write a base64-encoded image straight to disk.
@@ -149,9 +222,10 @@ function wrap(text, width = 24) {
   return lines.join("\n");
 }
 
-async function renderScene(scene, voiceId, idx, workDir) {
+async function renderScene(scene, voiceId, idx, workDir, animate) {
   const audioPath = path.join(workDir, `a${idx}.mp3`);
   const imgPath = path.join(workDir, `i${idx}.jpg`);
+  const vidPath = path.join(workDir, `v${idx}.mp4`);
   const outPath = path.join(workDir, `s${idx}.mp4`);
 
   await tts(scene.text, voiceId, audioPath);
@@ -161,15 +235,49 @@ async function renderScene(scene, voiceId, idx, workDir) {
   const caption = escapeDrawText(wrap(scene.caption || scene.text));
   const frames = Math.max(1, Math.round(dur * 30));
 
-  // Ken-Burns slow zoom + caption overlay, full 1080x1920 @ 30fps.
-  const vf =
-    `scale=1080:1920:force_original_aspect_ratio=increase,` +
-    `crop=1080:1920,` +
-    `zoompan=z='min(zoom+0.0008,1.15)':d=${frames}:s=1080x1920:fps=30,` +
+  // Caption overlay (shared by both paths)
+  const captionVf =
     `drawbox=y=ih-360:color=black@0.55:width=iw:height=360:t=fill,` +
     `drawtext=text='${caption}':fontcolor=white:fontsize=52:` +
     `x=(w-text_w)/2:y=h-300:line_spacing=12:` +
     `fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf`;
+
+  if (animate) {
+    // Animate the still into a real-motion clip, then loop/trim it to the
+    // voiceover length and burn the caption over the moving video.
+    try {
+      await genVideo(imgPath, scene.videoPrompt || scene.imagePrompt, vidPath);
+    } catch (err) {
+      console.error(`Scene ${idx} animation failed, falling back to still:`, err.message);
+      return renderScene(scene, voiceId, idx, workDir, false);
+    }
+    // The Kling clip is silent and ~KLING_DURATION long; the voiceover may be
+    // longer, so loop the video to cover the audio, then cut to audio length.
+    const vf =
+      `scale=1080:1920:force_original_aspect_ratio=increase,` +
+      `crop=1080:1920,` +
+      captionVf;
+    await execFileP("ffmpeg", [
+      "-y",
+      "-stream_loop", "-1", "-i", vidPath,
+      "-i", audioPath,
+      "-vf", vf,
+      "-t", String(dur),
+      "-map", "0:v:0", "-map", "1:a:0",
+      "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p",
+      "-c:a", "aac", "-b:a", "128k",
+      "-shortest",
+      outPath,
+    ]);
+    return outPath;
+  }
+
+  // Ken-Burns slow zoom + caption overlay on the still (unchanged path).
+  const vf =
+    `scale=1080:1920:force_original_aspect_ratio=increase,` +
+    `crop=1080:1920,` +
+    `zoompan=z='min(zoom+0.0008,1.15)':d=${frames}:s=1080x1920:fps=30,` +
+    captionVf;
 
   await execFileP("ffmpeg", [
     "-y",
@@ -186,17 +294,105 @@ async function renderScene(scene, voiceId, idx, workDir) {
   return outPath;
 }
 
+// ---- Carousel slide rendering ----
+// Build one branded 1080x1350 (4:5) slide PNG: the Flux image as background,
+// darkened, with large wrapped text + a slide counter. 4:5 is the IG-friendly
+// portrait ratio; the FIRST slide's ratio governs the whole carousel.
+async function renderSlide(scene, idx, total, workDir) {
+  const imgPath = path.join(workDir, `ci${idx}.jpg`);
+  const outPath = path.join(workDir, `slide${idx}.png`);
+  await resolveImage(scene, imgPath);
+
+  const title = escapeDrawText(wrap(scene.caption || scene.text, 20));
+  const counter = `${idx + 1}/${total}`;
+  const isFirst = idx === 0;
+  const isLast = idx === total - 1;
+  // Slightly different treatment for cover vs body vs CTA slide.
+  const titleSize = isFirst ? 76 : 60;
+  const titleY = isFirst ? "(h-text_h)/2-80" : "h*0.62";
+
+  const filters = [
+    `scale=1080:1350:force_original_aspect_ratio=increase`,
+    `crop=1080:1350`,
+    `eq=brightness=-0.12`,
+    `drawbox=y=0:color=black@0.30:width=iw:height=ih:t=fill`,
+    `drawtext=text='${title}':fontcolor=white:fontsize=${titleSize}:` +
+      `x=(w-text_w)/2:y=${titleY}:line_spacing=14:` +
+      `box=1:boxcolor=black@0.35:boxborderw=28:` +
+      `fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf`,
+    `drawtext=text='${counter}':fontcolor=white@0.85:fontsize=40:` +
+      `x=w-text_w-50:y=50:` +
+      `fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf`,
+  ];
+  if (!isFirst && !isLast) {
+    // swipe hint on body slides
+    filters.push(
+      `drawtext=text='swipe →':fontcolor=white@0.8:fontsize=38:` +
+      `x=w-text_w-50:y=h-90:` +
+      `fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf`
+    );
+  }
+
+  await execFileP("ffmpeg", [
+    "-y",
+    "-i", imgPath,
+    "-vf", filters.join(","),
+    "-frames:v", "1",
+    outPath,
+  ]);
+  return outPath;
+}
+
+// Render a carousel: N slide PNGs, return their public file URLs.
+async function runCarouselJob(id, scenes, workDir) {
+  const slides = scenes.slice(0, CAROUSEL_MAX_SLIDES);
+  const urls = [];
+  for (let i = 0; i < slides.length; i++) {
+    const p = await renderSlide(slides[i], i, slides.length, workDir);
+    const name = `${id}_slide${i}.png`;
+    const dest = path.join(TMP, "out", name);
+    fs.copyFileSync(p, dest);
+    urls.push(`${PUBLIC_URL}/files/${name}`);
+  }
+  return urls;
+}
+
 // In-memory job store. { status: 'processing'|'done'|'error', videoUrl?, error? }
 const jobs = {};
 
 // Run the full render in the background, updating the job record as it goes.
-async function runJob(id, scenes, voiceId) {
+async function runJob(id, scenes, voiceId, format) {
   const workDir = path.join(TMP, id);
   fs.mkdirSync(workDir, { recursive: true });
   try {
+    // CAROUSEL path: render still slides, publish as a multi-image post.
+    if (format === "carousel" && ENABLE_CAROUSEL) {
+      const imageUrls = await runCarouselJob(id, scenes, workDir);
+      fs.rmSync(workDir, { recursive: true, force: true });
+      jobs[id] = { status: "done", type: "carousel", imageUrls };
+      return;
+    }
+
+    // VIDEO path (standard / listicle / wildcard all render as video).
+    // Decide which scenes get real motion (Kling) vs Ken-Burns still.
+    // Rule: the hook (scene 0) always animates, plus any scene explicitly
+    // flagged (scene.animate === true) or marked as the product/demo beat.
+    // Hard-capped by MAX_ANIMATED_SCENES (default 2) to control cost.
+    const maxAnimated = parseInt(process.env.MAX_ANIMATED_SCENES || "2", 10);
+    const animateIdx = new Set();
+    animateIdx.add(0); // hook
+    scenes.forEach((s, i) => {
+      const flagged = s.animate === true ||
+        /demo|product|dashboard|screen|in[- ]app|shows|watch/i.test(`${s.sceneType || ""} ${s.caption || ""}`);
+      if (flagged) animateIdx.add(i);
+    });
+    // Trim to the cap, preserving order (hook first).
+    const animatedList = [...animateIdx].sort((a, b) => a - b).slice(0, maxAnimated);
+    const animatedSet = new Set(animatedList);
+
     const clips = [];
     for (let i = 0; i < scenes.length; i++) {
-      clips.push(await renderScene(scenes[i], voiceId || DEFAULT_VOICE, i, workDir));
+      clips.push(await renderScene(scenes[i], voiceId || DEFAULT_VOICE, i, workDir, animatedSet.has(i)));
     }
 
     const listPath = path.join(workDir, "list.txt");
@@ -204,15 +400,19 @@ async function runJob(id, scenes, voiceId) {
 
     const finalName = `${id}.mp4`;
     const finalPath = path.join(TMP, "out", finalName);
+    // Re-encode on concat (not -c copy): animated (Kling) and still (Ken-Burns)
+    // clips take different render paths, so re-encoding guarantees a clean,
+    // uniform stitch even if encode params drift slightly between them.
     await execFileP("ffmpeg", [
       "-y",
       "-f", "concat", "-safe", "0", "-i", listPath,
-      "-c", "copy",
+      "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p",
+      "-c:a", "aac", "-b:a", "128k",
       finalPath,
     ]);
 
     fs.rmSync(workDir, { recursive: true, force: true });
-    jobs[id] = { status: "done", videoUrl: `${PUBLIC_URL}/files/${finalName}` };
+    jobs[id] = { status: "done", type: "video", videoUrl: `${PUBLIC_URL}/files/${finalName}` };
   } catch (err) {
     console.error(`Job ${id} failed:`, err);
     jobs[id] = { status: "error", error: String(err.message || err) };
@@ -221,14 +421,14 @@ async function runJob(id, scenes, voiceId) {
 
 // Kick off a render. Returns a jobId immediately; work continues in background.
 app.post("/render", (req, res) => {
-  const { scenes, voiceId } = req.body || {};
+  const { scenes, voiceId, format } = req.body || {};
   if (!Array.isArray(scenes) || scenes.length === 0) {
     return res.status(400).json({ error: "scenes[] required" });
   }
   const id = crypto.randomBytes(6).toString("hex");
   jobs[id] = { status: "processing" };
   // Fire and forget — do NOT await; respond right away.
-  runJob(id, scenes, voiceId);
+  runJob(id, scenes, voiceId, format || "standard");
   res.json({ jobId: id, status: "processing" });
 });
 
